@@ -1,0 +1,20 @@
+display_information:
+  name: Impact Logger
+  description: Logs Planet Detroit impacts from #impacts-kudos into the Impact Tracker
+  background_color: "#1a5336"
+features:
+  bot_user:
+    display_name: Impact Logger
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - reactions:read      # receive the 📊 reaction event
+      - chat:write          # post the button + the "✅ Logged" reply
+      - groups:history      # read messages in the private #impacts-kudos channel
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
+# NOTE: Event Subscriptions + Interactivity request URLs are added in the Slack UI
+# AFTER the Apps Script Web App is deployed (see SETUP.md) — they need the live URL.

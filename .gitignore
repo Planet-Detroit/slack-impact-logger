@@ -1,0 +1,13 @@
+# dependencies
+node_modules/
+
+# secrets & local config
+.env
+.env.*
+.vercel/
+
+# data (never commit real impact data)
+*.csv
+
+# os
+.DS_Store
