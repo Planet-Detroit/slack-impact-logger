@@ -1,14 +1,16 @@
-// Impact Logger — Slack front-end on Vercel (fast enough for Slack's 3s modal limit)
+// Impact Logger — Slack front-end + Google Sheets writer, on Vercel.
 //
-// Handles: Slack signature verification, the 📊 reaction (→ button), the button
-// (→ opens the modal FAST), and modal submit (→ hands the payload to the existing
-// Apps Script, which appends the row to the sheet and posts the "✅ Logged" reply).
+// Handles: Slack signature verification, the auto-button on new messages, opening the
+// modal, and modal submit → writes the row directly to the Google Sheet (service
+// account) + posts the "✅ Logged" reply. De-duplicates and surfaces write failures.
 //
 // Env vars (set in Vercel Project Settings → Environment Variables):
 //   SLACK_SIGNING_SECRET   Slack app → Basic Information → Signing Secret
-//   SLACK_BOT_TOKEN        xoxb-... (same bot token as before)
-//   CHANNEL_ID             YOUR_CHANNEL_ID
-//   APPS_SCRIPT_URL        https://script.google.com/macros/s/AKfy…/exec?secret=YOUR_URL_SECRET
+//   SLACK_BOT_TOKEN        Slack bot token (xoxb-...)
+//   CHANNEL_ID             Slack channel ID (C...)
+//   SHEET_ID               Google Sheet ID
+//   SHEET_TAB              tab name (default "Impacts")
+//   GOOGLE_SA_JSON         service-account JSON key (with Editor access to the sheet)
 import crypto from "crypto";
 import { waitUntil } from "@vercel/functions";
 
@@ -67,7 +69,78 @@ async function slack(method, payload) {
   return r.json();
 }
 
-// ---- Block Kit builders (block_ids match what the Apps Script expects) ------
+// ---- Google Sheets write (service account, no Apps Script) ------------------
+const SHEETS = "https://sheets.googleapis.com/v4/spreadsheets";
+
+async function googleToken() {
+  const creds = JSON.parse(process.env.GOOGLE_SA_JSON);
+  const now = Math.floor(Date.now() / 1000);
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const head = b64({ alg: "RS256", typ: "JWT" });
+  const claim = b64({ iss: creds.client_email, scope: "https://www.googleapis.com/auth/spreadsheets", aud: creds.token_uri, iat: now, exp: now + 3600 });
+  const sig = crypto.createSign("RSA-SHA256").update(`${head}.${claim}`).sign(creds.private_key, "base64url");
+  const j = await (await fetch(creds.token_uri, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: `${head}.${claim}.${sig}` }),
+  })).json();
+  if (!j.access_token) throw new Error("Google auth failed: " + JSON.stringify(j).slice(0, 150));
+  return j.access_token;
+}
+
+// Duplicate guard: column Q holds the Slack permalink, which embeds the message ts.
+async function alreadyLogged(token, tsKey) {
+  const tab = process.env.SHEET_TAB || "Impacts";
+  const url = `${SHEETS}/${process.env.SHEET_ID}/values/${encodeURIComponent(tab + "!Q2:Q")}?majorDimension=COLUMNS`;
+  const j = await (await fetch(url, { headers: { Authorization: "Bearer " + token } })).json();
+  const col = (j.values && j.values[0]) || [];
+  return col.some((val) => String(val).includes(tsKey));
+}
+
+async function appendRow(token, values) {
+  const tab = process.env.SHEET_TAB || "Impacts";
+  const url = `${SHEETS}/${process.env.SHEET_ID}/values/${encodeURIComponent(tab + "!A:S")}:append?valueInputOption=USER_ENTERED`;
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify({ values: [values] }),
+  });
+  if (!r.ok) throw new Error("Sheet append failed: " + r.status + " " + (await r.text()).slice(0, 150));
+}
+
+// Extract the modal fields → dedup → append the row → post the ✅ reply.
+async function logImpact(payload) {
+  const v = payload.view.state.values;
+  const ref = JSON.parse(payload.view.private_metadata);
+  const txt = (b) => (v[b]?.[b]?.value || "").trim();
+  const date = (b) => v[b]?.[b]?.selected_date || "";
+  const sel = (b) => v[b]?.[b]?.selected_option?.value || "";
+  const multi = (b) => (v[b]?.[b]?.selected_options || []).map((o) => o.value).join(", ");
+
+  const tsKey = "p" + String(ref.ts).replace(".", "");
+  const token = await googleToken();
+  if (await alreadyLogged(token, tsKey)) return; // one message → one row (idempotent)
+
+  const pl = await slack("chat.getPermalink", { channel: ref.channel, message_ts: ref.ts });
+  const permalink = pl.ok ? pl.permalink : `https://app.slack.com/archives/${ref.channel}/${tsKey}`;
+  const loggedBy = payload.user?.name || payload.user?.username || "";
+  const stamp = new Intl.DateTimeFormat("en-US", { timeZone: process.env.TZ_NAME || "America/Detroit", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: false }).format(new Date());
+
+  // Row order MUST match the sheet header, columns A…S:
+  const row = [
+    stamp, loggedBy, txt("description"), date("date"), txt("staff"),
+    txt("story_link"), txt("impact_link"), multi("topic"),
+    sel("dim::Individual"), sel("dim::Network/Community"), sel("dim::Institutional"),
+    sel("dim::Media"), sel("dim::Organizational"),
+    txt("grant"), txt("partners"), txt("notes"), permalink, "slack-modal", "",
+  ];
+  await appendRow(token, row);
+
+  const by = loggedBy ? " by " + loggedBy : "";
+  await slack("chat.postMessage", { channel: ref.channel, thread_ts: ref.ts, text: "✅ Logged to the Impact Tracker" + by + "." });
+}
+
+// ---- Block Kit builders (block_ids match the row fields written above) ------
 function staticSelect(id, label, options) {
   return {
     type: "input", optional: true, block_id: id,
@@ -183,13 +256,21 @@ export default async function handler(req, res) {
   }
 
   if (payload.type === "view_submission") {
-    // Close the modal instantly; hand the write off to the existing Apps Script.
-    waitUntil(fetch(process.env.APPS_SCRIPT_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: "payload=" + encodeURIComponent(payloadStr),
-    }));
+    // Close the modal instantly (Slack's 3s limit), then write the row directly to
+    // the Sheet. If the write throws, tell the user so the impact is never silently lost.
+    const ref = JSON.parse(payload.view.private_metadata);
     res.status(200).send("");
+    waitUntil((async () => {
+      try {
+        await logImpact(payload);
+      } catch (e) {
+        await slack("chat.postMessage", {
+          channel: ref.channel,
+          thread_ts: ref.ts,
+          text: "⚠️ That impact didn't save — please click *📝 Log this impact* and try again. (If it keeps happening, let Nina know.)",
+        });
+      }
+    })());
     return;
   }
 
